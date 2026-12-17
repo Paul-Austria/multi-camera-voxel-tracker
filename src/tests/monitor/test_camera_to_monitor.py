@@ -67,6 +67,22 @@ class CameraToMonitorTest(unittest.TestCase):
                 self.assertFalse(cam["incomplete"])
                 self.assertEqual(view["rejected"], {})
                 self.assertEqual([i for i in view["incidents"] if i["node"] == "camera0"], [])
+
+                # Marker positions sent by camera0 in both status and image overlay, plus projected 3D markers
+                st_markers = cam["latest"]["status"]["markers"]
+                ov_markers = cam["latest"]["image"]["overlay"]["markers"]
+                self.assertGreaterEqual(len(st_markers), 8)
+                self.assertEqual([m["id"] for m in st_markers], [m["id"] for m in ov_markers])
+                for sm, om in zip(st_markers, ov_markers):
+                    self.assertEqual(om["sensor_u"], sm["u"])
+                    self.assertEqual(om["sensor_v"], sm["v"])
+                    self.assertAlmostEqual(om["u"], sm["u"] * 0.5, places=1)
+                    self.assertAlmostEqual(om["v"], sm["v"] * 0.5, places=1)
+                    self.assertEqual(len(om["corners"]), 4)
+                    self.assertIsNotNone(sm["reproj_px"])
+                self.assertGreaterEqual(sum(cam["latest"]["status"]["marker_planes"].values()), 8)
+                self.assertIsNotNone(cam["projected_markers"])
+                self.assertGreaterEqual(len(cam["projected_markers"]), 8)
             finally:
                 mon.close()
                 log.close()

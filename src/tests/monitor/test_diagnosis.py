@@ -96,6 +96,10 @@ class DiagnoseTest(unittest.TestCase):
         self.assertTrue(any("camera0 is not calibrated" in x for x in texts(hints, "warn")))
         self.assertTrue(any("80.0 ms after exposure" in x for x in texts(hints)))
 
+        hints_mk = diagnose(nodes(control=node(status=st), camera0=node(status=camera_status(
+            calibrated=False, markers=[{"id": 4}] * 7, marker_planes={"floor": 0, "far_x": 4, "far_y": 3}))))
+        self.assertTrue(any("7 markers seen: fl:0 fx:4 fy:3" in x for x in texts(hints_mk, "warn")))
+
     def test_camera_reaches_control_but_not_the_laptop(self) -> None:
         hints = diagnose(nodes(camera1=node(seen=False)))
         self.assertEqual(texts(hints), [])

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from monitor.monitor_server import MonitorServer
-from monitor.overlay import project
+from monitor.overlay import project, project_markers
 from tests.common import fixtures as fx
 from tests.monitor.helpers import MS, S, config, image, monitor
 
@@ -120,6 +120,18 @@ class OverlayViewTest(unittest.TestCase):
         self.assertEqual(f["slot_seq"], 2)
         self.assertIsNone(f["ball"])
         self.assertIsNone(f["offset_px"])
+
+    def test_projected_markers_available_with_calibration_even_without_control_slots(self) -> None:
+        self.server.feed(monitor(f"camera{CAM}", "image", image(7), seq=0), T)
+        self.assertIsNone(self.server.view(T)["nodes"][f"camera{CAM}"]["projected_markers"])
+        self.server.feed(fx.raw(fx.CAMERA_CALIBRATION), T)
+        proj = self.server.view(T)["nodes"][f"camera{CAM}"]["projected_markers"]
+        self.assertIsNotNone(proj)
+        self.assertGreater(len(proj), 0)
+        self.assertEqual(len(proj[0]["corners"]), 4)
+        # Behind-camera marker is excluded by project_markers
+        behind = [{"id": 99, "plane": "floor", "corners_mm": [[0.0, 0.0, -10.0]] * 4}]
+        self.assertEqual(project_markers(SIMPLE, behind, (640, 480), (320, 240)), [])
 
 
 if __name__ == "__main__":

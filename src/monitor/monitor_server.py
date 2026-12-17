@@ -38,7 +38,7 @@ from common.messages import NODES, CameraCalibration, GalvoStatus, MessageCodec,
     Rejected, Target
 from monitor.chain import LaptopChain
 from monitor.diagnosis import diagnose
-from monitor.overlay import FusedOverlay
+from monitor.overlay import FusedOverlay, project_markers
 from monitor.plausibility import MIN_FRAME_RATE, WCET_MS, Incident, PlausibilityChecker
 
 _S = 1_000_000_000
@@ -56,6 +56,7 @@ TIMELINE_EVENTS = frozenset({"readiness", "mode_change", "safe", "safety_fault",
 GALVO_STATUS_MAX_AGE_MS = 100.0          # F-VLT-25, D-50: two galvo status periods, then "status lost"
 _DASHBOARD = Path(__file__).resolve().parent / "dashboard" / "index.html"
 _PROFILE = Path(__file__).resolve().parent.parent / "config" / "camera_profile.json"
+_MARKER_MAP = Path(__file__).resolve().parent.parent / "config" / "marker_map_400mm.json"
 
 
 def _node_of(msg: object) -> str:
@@ -79,10 +80,19 @@ def _seq_of(msg: object) -> int | None:
 class MonitorServer:
     def __init__(self, config: Config, bind_udp: tuple[str, int], bind_http: tuple[str, int],
                  session_dir: Path = Path("monitor_sessions"), stale_after_s: float = 2.0,
-                 camera_profile: Path = _PROFILE) -> None:
+                 camera_profile: Path = _PROFILE, marker_map: Path | None = _MARKER_MAP) -> None:
         self._stale_ns = int(stale_after_s * _S)
         image = json.loads(camera_profile.read_text())["image"]              # D-64: sensor size
-        self._overlay = FusedOverlay((image["width_px"], image["height_px"]), config.get("ball_radius_mm"))
+        self._sensor_px = (int(image["width_px"]), int(image["height_px"]))
+        self._markers_3d: list[dict[str, Any]] = []
+        if marker_map is not None and Path(marker_map).exists():
+            try:
+                raw_mm = json.loads(Path(marker_map).read_text(encoding="utf-8"))
+                if isinstance(raw_mm, dict) and isinstance(raw_mm.get("markers"), list):
+                    self._markers_3d = list(raw_mm["markers"])
+            except (OSError, ValueError):
+                self._markers_3d = []
+        self._overlay = FusedOverlay(self._sensor_px, config.get("ball_radius_mm"))
         self._offset_limit_ms = config.get("clock_sync_limit_ms")
         self._pose_limit_px = pose_check_limit_px(config)
         self._store_images = config.get("store_images")
@@ -274,8 +284,11 @@ class MonitorServer:
                 }
                 if name.startswith("camera"):
                     img = s["latest"].get("image")
+                    cal = s["mirror"].get("CameraCalibration")
                     nodes[name]["fused"] = None if img is None else self._overlay.for_image(
-                        s["mirror"].get("CameraCalibration"), int(name[len("camera"):]), img, t_now)
+                        cal, int(name[len("camera"):]), img, t_now)
+                    img_px = (int(img["width"]), int(img["height"])) if img is not None else self._sensor_px
+                    nodes[name]["projected_markers"] = project_markers(cal, self._markers_3d, self._sensor_px, img_px)
             self._mismatch(nodes, "software_version")
             self._mismatch(nodes, "setup_revision")
             return {
@@ -294,6 +307,7 @@ class MonitorServer:
                            "camera_action_hwm_ms": WCET_MS["T1"]["camera_action"],
                            "aiming_error_mm": self._aim_limit_mm, "galvo_age_ms": GALVO_STATUS_MAX_AGE_MS,
                            "target_age_ms": self._laser_timeout_ms},
+                "sensor_px": {"w": self._sensor_px[0], "h": self._sensor_px[1]},
                 "session_file": self.session_file.name,
             }
 
@@ -445,6 +459,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--http", default="127.0.0.1:8080", help="dashboard address (D-23: local browser only)")
     parser.add_argument("--session-dir", type=Path, default=Path("monitor_sessions"))
     parser.add_argument("--profile", type=Path, default=base / "camera_profile.json", help="camera profile (sensor size)")
+    parser.add_argument("--marker-map", type=Path, default=base / "marker_map_400mm.json",
+                        help="3D cube marker map for projecting expected marker positions")
     args = parser.parse_args(argv)
     config = Config.load(args.config, "control")                    # D-26: shared keys only
     if config.get("monitor_host") is None:
@@ -452,7 +468,7 @@ def main(argv: list[str] | None = None) -> int:
     _, udp_port = config.get("monitor_host")
     http_host, _, http_port = args.http.rpartition(":")
     server = MonitorServer(config, ("0.0.0.0", udp_port), (http_host, int(http_port)), session_dir=args.session_dir,
-                           camera_profile=args.profile)
+                           camera_profile=args.profile, marker_map=args.marker_map)
     print(f"monitor: UDP {udp_port}, dashboard http://{args.http}/, session file {server.session_file}")
     try:
         server.serve_forever()

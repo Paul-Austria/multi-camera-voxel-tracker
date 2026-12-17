@@ -28,7 +28,7 @@ from camera.detector import Detection, Detector
 from camera.frame_source import Frame, FrameSource
 from camera.marker_map import MarkerMap
 from camera.monitor_image_worker import MonitorImageWorker
-from camera.pose_checker import PoseCheckWorker, PoseChecker
+from camera.pose_checker import PoseCheckWorker, PoseChecker, empty_marker_report
 from common.camera_model import CameraModel
 from common.clock_status import ClockStatus
 from common.config import Config, calibration_limit_px, debug_limit_warning, pose_check_limit_px
@@ -140,6 +140,7 @@ class CameraNode:
         self._last_image_push_mono: MonoNs = 0
         self._last_marker_debug_mono: MonoNs = 0
         self._cached_marker_debug: dict[str, Any] | None = None
+        self._latest_marker_report: dict[str, Any] = empty_marker_report(marker_map)
         self._last_cal_failure_text: str = ""
         self._last_cal_rms_px: float | None = None
         self._last_status_push_mono: MonoNs = 0
@@ -200,6 +201,7 @@ class CameraNode:
         self.last_pose_error_px = cal.reprojection_error_px
         self._last_cal_failure_text = ""
         self._last_cal_rms_px = cal.reprojection_error_px
+        _, _, self._latest_marker_report = self.pose_checker.inspect(reference_image, cal)
         self._install_marker_regions(cal, reference_image)
         if self.calibration_out_path is not None:
             self.setup.store(self.calibration_out_path, cal)
@@ -224,6 +226,8 @@ class CameraNode:
         try:
             cal = self.calibrator.try_calibrate_frame(image)
         except CalibrationFailed as exc:
+            if self._pose_worker is None:
+                _, _, self._latest_marker_report = self.pose_checker.inspect(image, None)
             summary = Calibrator.format_debug(exc.details) if exc.details else exc.reason
             self._last_cal_failure_text = f"{exc.reason} ({summary})" if exc.details else exc.reason
             self._last_cal_rms_px = exc.details.get("best_rms_px")
@@ -257,6 +261,8 @@ class CameraNode:
             self.calibrated = False
             self.pose_ok = False
             self.calibration = None
+            if last_image:
+                _, _, self._latest_marker_report = self.pose_checker.inspect(last_image[0], None)
             summary = Calibrator.format_debug(exc.details) if exc.details else ""
             reason_str = f"{exc.reason} ({summary})" if summary else exc.reason
             self._last_cal_failure_text = reason_str
@@ -318,7 +324,8 @@ class CameraNode:
         """Run one pose check inline against the calibrated model; mark uncalibrated on > 2 px shift."""
         if not self.calibrated or self.calibration is None:
             return False
-        ok, err_px = self.pose_checker.check(image, self.calibration)
+        ok, err_px, report = self.pose_checker.inspect(image, self.calibration)
+        self._latest_marker_report = report
         self._last_pose_check_mono = self.clock.mono()
         return self._apply_pose_result(ok, err_px)
 
@@ -378,15 +385,34 @@ class CameraNode:
         self._last_image_push_mono = now_mono
         # Marker boxes and status bar only with --debug-markers (test branch): they cost a second full
         # ArUco detection per second; the journal's calibration line carries the same numbers.
-        job = (frame_seq, t_exp_ns, image, det, self.debug_markers, now_mono)
+        job = (frame_seq, t_exp_ns, image, det, self.debug_markers, now_mono, self._latest_marker_report)
         if self._image_worker is not None:
             self._image_worker.submit(job)       # frame images are fresh arrays per capture: no copy needed
         else:
             self._render_monitor_image(job)
 
+    @staticmethod
+    def _scale_markers(markers: list[dict[str, Any]], sx: float, sy: float) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for m in markers:
+            entry: dict[str, Any] = {
+                "id": m["id"],
+                "u": round(m["u"] * sx, 2),
+                "v": round(m["v"] * sy, 2),
+                "corners": [[round(pt[0] * sx, 2), round(pt[1] * sy, 2)] for pt in m["corners"]],
+                "sensor_u": m["u"],
+                "sensor_v": m["v"],
+            }
+            if "plane" in m:
+                entry["plane"] = m["plane"]
+            if "reproj_px" in m:
+                entry["reproj_px"] = m["reproj_px"]
+            out.append(entry)
+        return out
+
     def _render_monitor_image(self, job: tuple) -> None:
         """Scale, annotate, JPEG-encode and push one preview (in the image worker thread when it runs)."""
-        frame_seq, t_exp_ns, image, det, show_markers, now_mono = job
+        frame_seq, t_exp_ns, image, det, show_markers, now_mono, marker_rep = job
         h, w = image.shape[:2]
         tw = min(self._monitor_w, w)
         th = min(self._monitor_h, h)
@@ -418,6 +444,11 @@ class CameraNode:
                 "u": round(det.spot[0] * sx, 2),
                 "v": round(det.spot[1] * sy, 2),
             },
+            "markers": self._scale_markers(marker_rep["markers"], sx, sy),
+            "unknown_markers": self._scale_markers(marker_rep["unknown_markers"], sx, sy),
+            "marker_planes": dict(marker_rep["plane_counts"]),
+            "marker_rejected": int(marker_rep["rejected_count"]),
+            "markers_baked": bool(show_markers),
         }
         self.monitor.push("image", {
             "frame_seq": frame_seq,
@@ -490,14 +521,20 @@ class CameraNode:
             self.announce_calibration()
 
         if self._pose_worker is not None:
-            worker_res = self._pose_worker.poll_result()
-            if worker_res is not None and self.calibrated:
-                self._apply_pose_result(worker_res[0], worker_res[1])
-            if self.calibrated and self.calibration is not None and (now_mono - self._last_pose_check_mono >= self._pose_period_ns):
+            worker_res = self._pose_worker.poll_inspection()
+            if worker_res is not None:
+                ok, err_px, report, checked_cal = worker_res
+                self._latest_marker_report = report
+                if checked_cal and self.calibrated:
+                    self._apply_pose_result(ok, err_px)
+            if now_mono - self._last_pose_check_mono >= self._pose_period_ns:
                 self._last_pose_check_mono = now_mono
-                self._pose_worker.submit(frame.image, self.calibration)
+                self._pose_worker.submit(frame.image, self.calibration if self.calibrated else None)
         elif self.calibrated and (now_mono - self._last_pose_check_mono >= self._pose_period_ns):
             self.run_pose_check(frame.image)
+        elif not self.calibrated and self._moved_latched and (now_mono - self._last_pose_check_mono >= self._pose_period_ns):
+            self._last_pose_check_mono = now_mono
+            _, _, self._latest_marker_report = self.pose_checker.inspect(frame.image, None)
 
         if det.ball is not None:
             self.balls_detected += 1
@@ -548,6 +585,7 @@ class CameraNode:
         if now_mono - self._last_status_push_mono >= self._status_period_ns:
             self._last_status_push_mono = now_mono
             reproj_val = float(self.last_pose_error_px) if np.isfinite(self.last_pose_error_px) else 999.0
+            marker_rep = self._latest_marker_report
             self.monitor.push("status", {
                 "calibrated": self.calibrated,
                 "calibration_id": self.calibration.calibration_id if self.calibration is not None else None,
@@ -560,6 +598,10 @@ class CameraNode:
                 "analogue_gain": frame.analogue_gain,
                 "synced": sync.synced,
                 "clock_offset_ns": str(sync.offset_ns),
+                "markers": marker_rep["markers"],
+                "unknown_markers": marker_rep["unknown_markers"],
+                "marker_planes": dict(marker_rep["plane_counts"]),
+                "marker_rejected": int(marker_rep["rejected_count"]),
             })
 
         if now_mono - self._last_health_mono >= HEALTH_PERIOD_NS:

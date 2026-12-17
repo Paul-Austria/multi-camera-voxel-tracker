@@ -65,7 +65,14 @@ def diagnose(nodes: dict[str, dict[str, Any]]) -> list[dict[str, str]]:
         obs = c.get("observation")
         cal = c.get("calibration") or {}
         if v.get("seen") and cs.get("calibrated") is False:
-            _hint(out, "warn", cam, f"{cam} is not calibrated yet — it needs enough cube markers on at least two "
+            mp = cs.get("marker_planes")
+            mk = cs.get("markers")
+            if isinstance(mp, dict):
+                cnt = len(mk) if isinstance(mk, list) else sum(int(x) for x in mp.values())
+                plane_str = f" ({cnt} markers seen: fl:{mp.get('floor', 0)} fx:{mp.get('far_x', 0)} fy:{mp.get('far_y', 0)})"
+            else:
+                plane_str = ""
+            _hint(out, "warn", cam, f"{cam} is not calibrated yet{plane_str} — it needs enough cube markers on at least two "
                                     "planes in view; see its events for the marker counts", "calibration")
         if ctl_alive and obs is not None and not v.get("seen"):
             _hint(out, "warn", cam, f"The control node receives {cam}, but the laptop never heard from it — check "

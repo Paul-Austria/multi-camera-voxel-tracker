@@ -36,6 +36,53 @@ def project(cal: dict[str, Any], p: Sequence[float]) -> tuple[float, float, floa
     return K[0] * xd + K[1] * yd + K[2], K[4] * yd + K[5], z
 
 
+def project_markers(
+    cal: dict[str, Any] | None,
+    markers_3d: Sequence[dict[str, Any]],
+    sensor_px: tuple[int, int],
+    image_px: tuple[int, int],
+) -> list[dict[str, Any]] | None:
+    """Project known 3D cube markers into preview image coordinates using mirrored CameraCalibration."""
+    if cal is None or not markers_3d:
+        return None
+    sw, sh = sensor_px
+    iw, ih = image_px
+    sx, sy = iw / sw, ih / sh
+    cal_ids = set(cal.get("marker_ids") or ())
+    out: list[dict[str, Any]] = []
+    margin = 80.0
+    for m in markers_3d:
+        corners_mm = m.get("corners_mm") or ()
+        if len(corners_mm) != 4:
+            continue
+        pts_sensor: list[tuple[float, float]] = []
+        for corner in corners_mm:
+            q = project(cal, corner)
+            if q is None:
+                pts_sensor = []
+                break
+            pts_sensor.append((q[0], q[1]))
+        if len(pts_sensor) != 4:
+            continue
+        cu = sum(p[0] for p in pts_sensor) * 0.25
+        cv = sum(p[1] for p in pts_sensor) * 0.25
+        if not (-margin <= cu <= sw + margin and -margin <= cv <= sh + margin):
+            continue
+        mid = int(m["id"])
+        out.append({
+            "id": mid,
+            "plane": str(m.get("plane", "")),
+            "u": round(cu * sx, 2),
+            "v": round(cv * sy, 2),
+            "corners": [[round(px * sx, 2), round(py * sy, 2)] for px, py in pts_sensor],
+            "sensor_u": round(cu, 1),
+            "sensor_v": round(cv, 1),
+            "in_calibration": mid in cal_ids,
+        })
+    out.sort(key=lambda item: item["id"])
+    return out
+
+
 class FusedOverlay:
     def __init__(self, sensor_px: tuple[int, int], ball_radius_mm: float, keep_ns: int = _S) -> None:
         self._sensor = sensor_px

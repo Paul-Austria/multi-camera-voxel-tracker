@@ -136,6 +136,17 @@
   #diagcams td, #diagcams th { padding: 5px 8px; }
   #diagcams td { text-align: left; }
   .timeline li { grid-template-columns: 110px 130px 1fr; }
+  .mktog { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; margin-right: 8px;
+    border-radius: 4px; background: var(--panel2); border: 1px solid var(--line); color: var(--dim);
+    cursor: pointer; user-select: none; font-size: 12px; }
+  .mktog.active { color: var(--text); border-color: #2ea043; background: rgba(63,185,80,.12); }
+  .mklist { display: flex; flex-wrap: wrap; gap: 3px 5px; margin-top: 3px; }
+  .mkpill { display: inline-block; padding: 1px 5px; border-radius: 3px; background: var(--panel2);
+    border: 1px solid var(--line); font-family: var(--mono); font-size: 11px; color: var(--text); white-space: nowrap; }
+  .mkpill b { color: var(--ok); font-weight: 600; }
+  .mkpill.bad b { color: var(--warn); }
+  .mkpill.unk { border-color: #6b5420; }
+  .mkpill.unk b { color: var(--warn); }
 </style></head>
 <body>
 
@@ -162,9 +173,11 @@
   <button data-tab="health">Health</button>
   <button data-tab="incidents">Incidents &amp; events<span class="cnt" id="inccnt">0</span></button>
   <button data-tab="chain">Chain statistics</button>
-  <span class="dim" style="margin-left:auto;padding-bottom:8px;font-size:12px">
+  <span class="dim" style="margin-left:auto;padding-bottom:6px;font-size:12px;display:flex;align-items:center;gap:6px">
+    <span id="tog-markers" class="mktog active" title="Show or hide ArUco marker boxes and pixel coordinates on camera images">▣ markers</span>
+    <span><span style="color:#3fb950">▢</span> marker · <span style="color:#58a6ff">╌</span> expected ·
     <span style="color:#3fb950">◯</span> ball · <span style="color:#58a6ff">+</span> spot (camera) ·
-    <span style="color:#f0883e">◌</span> fused ball · <span style="color:#e3c32f">◇</span> aim point · <span style="color:#db61a2">×</span> measured spot (control)</span>
+    <span style="color:#f0883e">◌</span> fused ball · <span style="color:#e3c32f">◇</span> aim point · <span style="color:#db61a2">×</span> measured spot (control)</span></span>
 </nav>
 
 <main>
@@ -214,7 +227,7 @@
       </div>
       <div class="col">
         <div class="box"><h3>Cameras <span class="dim" style="text-transform:none;letter-spacing:0">as the laptop hears them · as the control node sees them</span></h3>
-          <table id="diagcams"><thead><tr><th>camera</th><th>laptop</th><th>calibrated</th><th>gate at control</th>
+          <table id="diagcams"><thead><tr><th>camera</th><th>laptop</th><th>calibrated</th><th>markers</th><th>gate at control</th>
             <th>observation</th><th>calibration at control</th><th>clock</th><th>ball · spot</th></tr></thead><tbody></tbody></table></div>
         <div class="box"><h3>Galvo node <span class="dim" style="text-transform:none;letter-spacing:0">GalvoStatus at the control node · own status at the laptop</span></h3>
           <div class="kvgrid" id="diaggalvo"></div></div>
@@ -298,8 +311,8 @@ const UNIT = { camera_input: "ms", camera_action: "ms", clock_offset: "ms", time
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const f = (v, d = 2) => (v === null || v === undefined || Number.isNaN(Number(v))) ? "—" : Number(v).toFixed(d);
 const tod = ns => { try { return new Date(Number(BigInt(ns) / 1000000n)).toISOString().slice(11, 23); } catch { return "—"; } };
-let view = null, lastEvent = 0;
-const images = {};                              // node → {seq, img}
+let view = null, lastEvent = 0, showMarkers = true;
+const images = {};                              // node → {seq, img, key}
 
 /* ---------- camera tiles ---------- */
 const ctx = {};
@@ -313,13 +326,82 @@ for (const id of [0, 1, 2]) {
   $("#cams").appendChild(el);
   ctx[n] = el.querySelector("canvas").getContext("2d");
 }
-function drawImage(n, payload, fused) {
-  // camera's own detection: green circle (ball), blue cross (spot). Control node's state (F-VLT-38, D-63):
-  // orange dashed circle (fused ball), yellow diamond (aim point), magenta x (measured spot).
+function scaleStatusMarkers(list, pw, ph) {
+  if (!Array.isArray(list)) return [];
+  const sp = (view && view.sensor_px) || { w: 640, h: 480 };
+  const kx = pw / sp.w, ky = ph / sp.h;
+  return list.map(m => ({
+    ...m,
+    sensor_u: m.sensor_u ?? m.u,
+    sensor_v: m.sensor_v ?? m.v,
+    u: m.u * kx,
+    v: m.v * ky,
+    corners: Array.isArray(m.corners) ? m.corners.map(pt => [pt[0] * kx, pt[1] * ky]) : [],
+  }));
+}
+function drawMarkerLabel(c, x, y, text, color) {
+  c.font = '10px ui-monospace, "JetBrains Mono", "DejaVu Sans Mono", monospace';
+  const tw = c.measureText(text).width;
+  const bx = Math.max(2, Math.min(478 - tw - 6, x - (tw + 6) / 2));
+  const by = Math.max(2, Math.min(358 - 14, y - 7));
+  c.fillStyle = "rgba(15, 18, 22, 0.80)";
+  c.fillRect(bx, by, tw + 6, 13);
+  c.fillStyle = color;
+  c.fillText(text, bx + 3, by + 10);
+}
+function drawPoly(c, pts, sx, sy) {
+  if (!Array.isArray(pts) || pts.length < 3) return;
+  c.beginPath();
+  c.moveTo(pts[0][0] * sx, pts[0][1] * sy);
+  for (let i = 1; i < pts.length; i++) c.lineTo(pts[i][0] * sx, pts[i][1] * sy);
+  c.closePath();
+  c.stroke();
+}
+function drawImage(n, payload, fused, status, projected) {
+  // camera's own detection: green polygons (markers), green circle (ball), blue cross (spot).
+  // Control node's state (F-VLT-38, D-63): orange dashed circle (fused ball), yellow diamond (aim point), magenta x (measured spot).
   const c = ctx[n];
+  const o = payload.overlay || {}, st = status || {};
+  const detMarkers = Array.isArray(o.markers) ? o.markers : scaleStatusMarkers(st.markers, payload.width, payload.height);
+  const unkMarkers = Array.isArray(o.unknown_markers) ? o.unknown_markers : scaleStatusMarkers(st.unknown_markers, payload.width, payload.height);
+  const limPx = view && view.limits ? view.limits.reprojection_px : 2.0;
   const paint = img => {
     c.drawImage(img, 0, 0, 480, 360);
-    const sx = 480 / payload.width, sy = 360 / payload.height, o = payload.overlay || {};
+    const sx = 480 / payload.width, sy = 360 / payload.height;
+    if (showMarkers && !o.markers_baked) {
+      const seenIds = new Set(detMarkers.map(m => m.id));
+      if (Array.isArray(projected)) {
+        for (const pm of projected) {
+          const px = pm.u * sx, py = pm.v * sy;
+          if (!seenIds.has(pm.id)) {
+            c.strokeStyle = "rgba(88, 166, 255, 0.50)"; c.lineWidth = 1.2; c.setLineDash([3, 3]);
+            drawPoly(c, pm.corners, sx, sy); c.setLineDash([]);
+            drawMarkerLabel(c, px, py, `(${pm.id})`, "#79c0ff");
+          } else {
+            c.strokeStyle = "rgba(88, 166, 255, 0.70)"; c.lineWidth = 1; c.setLineDash([]);
+            c.beginPath(); c.moveTo(px - 3, py); c.lineTo(px + 3, py); c.moveTo(px, py - 3); c.lineTo(px, py + 3); c.stroke();
+          }
+        }
+      }
+      for (const m of unkMarkers) {
+        c.strokeStyle = "#f0883e"; c.lineWidth = 1.5; c.setLineDash([4, 2]);
+        drawPoly(c, m.corners, sx, sy); c.setLineDash([]);
+        const su = m.sensor_u ?? m.u, sv = m.sensor_v ?? m.v;
+        drawMarkerLabel(c, m.u * sx, m.v * sy, `?${m.id} (${Math.round(su)},${Math.round(sv)})`, "#f0883e");
+      }
+      for (const m of detMarkers) {
+        const highErr = m.reproj_px != null && m.reproj_px > limPx;
+        const col = highErr ? "#e3a72f" : "#3fb950";
+        c.strokeStyle = col; c.lineWidth = 1.8; c.setLineDash([]);
+        drawPoly(c, m.corners, sx, sy);
+        if (Array.isArray(m.corners) && m.corners.length) {
+          c.fillStyle = col; c.beginPath();
+          c.arc(m.corners[0][0] * sx, m.corners[0][1] * sy, 2.5, 0, 2 * Math.PI); c.fill();
+        }
+        const su = m.sensor_u ?? m.u, sv = m.sensor_v ?? m.v;
+        drawMarkerLabel(c, m.u * sx, m.v * sy, `#${m.id} (${Math.round(su)},${Math.round(sv)})`, highErr ? "#f3cf7f" : "#7ee787");
+      }
+    }
     c.setLineDash([]);
     if (o.ball) { c.strokeStyle = "#3fb950"; c.lineWidth = 2; c.beginPath();
       c.arc(o.ball.u * sx, o.ball.v * sy, o.ball.radius_px * sx + 3, 0, 2 * Math.PI); c.stroke(); }
@@ -333,8 +415,10 @@ function drawImage(n, payload, fused) {
     if (fused.spot) { const x = fused.spot.u * sx, y = fused.spot.v * sy; c.strokeStyle = "#db61a2"; c.lineWidth = 2; c.beginPath();
       c.moveTo(x - 5, y - 5); c.lineTo(x + 5, y + 5); c.moveTo(x + 5, y - 5); c.lineTo(x - 5, y + 5); c.stroke(); }
   };
-  const prev = images[n], key = fused ? fused.slot_seq : null;
-  if (prev && prev.seq === payload.frame_seq) {          // same image: repaint only when its slot changed
+  const mSig = showMarkers ? detMarkers.map(m => `${m.id}:${Math.round(m.sensor_u ?? m.u)},${Math.round(m.sensor_v ?? m.v)}`).join(";")
+    + "|" + unkMarkers.length + "|" + (projected ? projected.length : 0) : "off";
+  const prev = images[n], key = (fused ? fused.slot_seq : "none") + "|" + mSig;
+  if (prev && prev.seq === payload.frame_seq) {          // same image: repaint when slot or marker overlay changed
     if (prev.key !== key && prev.img.complete) { prev.key = key; paint(prev.img); }
     return;
   }
@@ -342,6 +426,38 @@ function drawImage(n, payload, fused) {
   img.onload = () => paint(img);
   img.src = "data:image/jpeg;base64," + payload.jpeg_b64;
   images[n] = { seq: payload.frame_seq, img, key };
+}
+function planeSpan(label, cnt) {
+  const n = Number(cnt || 0), cls = n >= 4 ? "ok" : n > 0 ? "warn" : "dim";
+  return `<span class="num ${cls}">${esc(label)}:${n}</span>`;
+}
+function formatMarkersFact(s, imgPayload, limPx) {
+  const o = (imgPayload && imgPayload.overlay) || {};
+  const mks = Array.isArray(s.markers) ? s.markers : Array.isArray(o.markers) ? o.markers : null;
+  const unks = Array.isArray(s.unknown_markers) ? s.unknown_markers : Array.isArray(o.unknown_markers) ? o.unknown_markers : [];
+  const planes = s.marker_planes || o.marker_planes || null;
+  const rej = s.marker_rejected ?? o.marker_rejected ?? null;
+  if (!mks && !planes) return '<span class="dim">—</span>';
+  const list = mks || [];
+  const p = planes || { floor: 0, far_x: 0, far_y: 0 };
+  const qualPlanes = [p.floor || 0, p.far_x || 0, p.far_y || 0].filter(x => x >= 4).length;
+  const cntCls = qualPlanes >= 2 ? "ok" : list.length > 0 ? "warn" : "dim";
+  let summary = `<span class="num ${cntCls}">${list.length} seen</span> · ${planeSpan("fl", p.floor)} ${planeSpan("fx", p.far_x)} ${planeSpan("fy", p.far_y)}`;
+  if (unks.length) summary += ` · <span class="num warn">?${unks.length}</span>`;
+  if (rej) summary += ` <span class="num lim">rej:${rej}</span>`;
+  const pills = list.map(m => {
+    const su = m.sensor_u ?? m.u, sv = m.sensor_v ?? m.v;
+    const highErr = m.reproj_px != null && m.reproj_px > limPx;
+    const cStr = Array.isArray(m.corners) ? m.corners.map(pt => `(${f(pt[0], 1)},${f(pt[1], 1)})`).join(" ") : "";
+    const tip = `marker #${m.id}${m.plane ? " (" + m.plane + ")" : ""} · center (${f(su, 1)}, ${f(sv, 1)}) px`
+      + (m.reproj_px != null ? ` · reproj ${f(m.reproj_px, 2)} px` : "")
+      + (cStr ? ` · corners ${cStr}` : "");
+    return `<span class="mkpill${highErr ? " bad" : ""}" title="${esc(tip)}"><b>#${m.id}</b> ${Math.round(su)},${Math.round(sv)}</span>`;
+  }).concat(unks.map(m => {
+    const su = m.sensor_u ?? m.u, sv = m.sensor_v ?? m.v;
+    return `<span class="mkpill unk" title="${esc(`unknown ArUco ID ${m.id} · center (${f(su, 1)}, ${f(sv, 1)}) px`)}"><b>?${m.id}</b> ${Math.round(su)},${Math.round(sv)}</span>`;
+  })).join("");
+  return summary + (pills ? `<div class="mklist">${pills}</div>` : "");
 }
 
 /* ---------- helpers ---------- */
@@ -400,12 +516,13 @@ function render() {
     $("#stale-" + n).textContent = v.seen ? f(v.age_s, 1) + " s without data" : "";
     $("#cover2-" + n).textContent = v.seen ? "last image, not current" : "no data from this camera yet";
     $("#age-" + n).textContent = v.stale ? "stale" : v.incomplete ? "data incomplete" : "";
-    if (v.latest.image && !v.stale) drawImage(n, v.latest.image, v.fused);
+    if (v.latest.image && !v.stale) drawImage(n, v.latest.image, v.fused, s, v.projected_markers);
     const yes = b => b === undefined ? '<span class="dim">—</span>' : b ? '<span class="ok">✓</span>' : '<span class="bad">✗</span>';
     const off = s.clock_offset_ns !== undefined ? Number(s.clock_offset_ns) / 1e6 : null;
     $("#facts-" + n).innerHTML = !v.seen ? "" : `
       <span class="k">calibration</span><span>${yes(s.calibrated)} <span class="num dim">${s.calibration_id ? esc(s.calibration_id.slice(0, 4) + "…" + s.calibration_id.slice(-4)) : ""}</span></span>
       <span class="k">pose check</span><span>${yes(s.pose_ok)} ${val(v, "reprojection_px", f(s.reprojection_px), "/ " + f(L.reprojection_px, 1) + " px")}</span>
+      <span class="k">markers</span><span>${formatMarkersFact(s, v.latest.image, L.reprojection_px)}</span>
       <span class="k">frame rate</span><span>${val(v, "frame_rate_fps", f(s.frame_rate_fps, 1), "/ ≥ " + L.frame_rate_fps + " fps")}</span>
       <span class="k">ball · spot</span><span>${s.ball_seen ? '<span class="ok">●</span> seen' : '<span class="dim">○ not seen</span>'} · ${s.spot_seen ? '<span class="ok">+</span> seen' : '<span class="dim">+ not seen</span>'}</span>
       <span class="k">clock</span><span>${val(v, "synced", s.synced === false ? "not synced" : "synced")} · ${val(v, "clock_offset_ms", f(off), "/ ±" + f(L.clock_offset_ms) + " ms")}</span>
@@ -563,8 +680,12 @@ function renderDiag() {
       : cal.rx_age_ms == null ? '<span class="bad">none received</span>' : '<span class="warn">received, not held</span>';
     const clock = o ? (o.synced ? '<span class="ok">synced</span>' : '<span class="bad">not synced</span>') : s.synced === undefined ? "—" : s.synced ? "synced (laptop)" : '<span class="bad">not synced</span>';
     const bs = o ? `${o.ball ? '<span class="ok">●</span>' : '<span class="dim">○</span>'} ${o.spot ? '<span class="ok">+</span>' : '<span class="dim">+</span>'}` : "—";
+    const mp = s.marker_planes, mks = Array.isArray(s.markers) ? s.markers : null;
+    const mkDiag = !mp && !mks ? '<span class="dim">—</span>'
+      : `${mks ? mks.length : ""} · ${planeSpan("fl", (mp || {}).floor)} ${planeSpan("fx", (mp || {}).far_x)} ${planeSpan("fy", (mp || {}).far_y)}`
+        + (mks && mks.length ? ` <span class="dim">[${mks.map(m => m.id).join(",")}]</span>` : "");
     return `<tr><td>${n}</td><td>${laptop}</td><td>${yn(s.calibrated)} ${s.pose_ok === false ? '<span class="bad">pose ✗</span>' : ""}</td>
-      <td>${gate}</td><td class="num">${obs}</td><td class="num">${calc}</td><td>${clock}</td><td>${bs}</td></tr>`;
+      <td class="num">${mkDiag}</td><td>${gate}</td><td class="num">${obs}</td><td class="num">${calc}</td><td>${clock}</td><td>${bs}</td></tr>`;
   }).join("");
 
   // galvo
@@ -653,10 +774,15 @@ source.onmessage = e => { view = JSON.parse(e.data); lastEvent = Date.now(); ren
 setInterval(() => { $("#offline").style.display = Date.now() - lastEvent > 2000 ? "block" : "none";
   $("#vp").textContent = `viewport ${innerWidth} × ${innerHeight}`; }, 500);
 
-document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => {
-  document.querySelectorAll("#tabs button").forEach(x => x.classList.toggle("active", x === b));
+document.querySelectorAll("#tabs button[data-tab]").forEach(b => b.onclick = () => {
+  document.querySelectorAll("#tabs button[data-tab]").forEach(x => x.classList.toggle("active", x === b));
   document.querySelectorAll(".tab").forEach(x => x.classList.toggle("active", x.id === "tab-" + b.dataset.tab));
 });
+$("#tog-markers").onclick = () => {
+  showMarkers = !showMarkers;
+  $("#tog-markers").classList.toggle("active", showMarkers);
+  render();
+};
 $("#badges").onclick = e => {
   const b = e.target.closest(".badge"); if (!b) return;
   document.querySelector('#tabs button[data-tab="health"]').click();

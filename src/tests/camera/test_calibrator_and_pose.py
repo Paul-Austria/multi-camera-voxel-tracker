@@ -176,6 +176,25 @@ class CalibratorAndPoseTests(unittest.TestCase):
             assert res2 is not None
             self.assertFalse(res2[0])
             self.assertGreater(res2[1], 2.0)
+
+            # Uncalibrated inspection (cal=None) still reports 2D marker positions
+            self.assertTrue(worker.submit(sim.full_frame(), None))
+            insp = None
+            for _ in range(100):
+                insp = worker.poll_inspection()
+                if insp is not None:
+                    break
+                _time.sleep(0.02)
+            self.assertIsNotNone(insp)
+            assert insp is not None
+            ok_uncal, _err_uncal, rep, checked_cal = insp
+            self.assertFalse(ok_uncal)
+            self.assertFalse(checked_cal)
+            self.assertGreaterEqual(len(rep["markers"]), 8)
+            m0 = rep["markers"][0]
+            self.assertIn(m0["plane"], {"floor", "far_x", "far_y"})
+            self.assertEqual(len(m0["corners"]), 4)
+            self.assertIsNone(m0["reproj_px"])
         finally:
             worker.close()
 
